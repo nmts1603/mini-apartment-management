@@ -5,7 +5,7 @@ import { AuditLogsService } from 'src/audit-logs/audit-logs.service';
 import { CalculationMethod } from 'src/charge-types/enums/calculation-method.enum';
 import { RequestContext } from 'src/common/decorators/request-context.decorator';
 import { lockRow, selectOne, selectRows } from 'src/common/database/query.util';
-import { addDays, compactDate, toVnDate, vnToday } from 'src/common/utils/date.util';
+import { addDays, compactDate, daysBetween, daysInPeriod, firstDayOf, toVnDate, vnToday } from 'src/common/utils/date.util';
 import { formatMoney } from 'src/common/utils/text.util';
 import { NotificationType } from 'src/notifications/enums/notification-type.enum';
 import { NotificationsService } from 'src/notifications/notifications.service';
@@ -91,9 +91,9 @@ export class RentCycleService {
     );
     if (existing) return null;
 
-    // Mỗi ngày ở chỉ tính tiền phòng một lần: bỏ tháng đã có tiền phòng trên hóa đơn tháng
-    const billed = new Set(await this.monthsWithMonthlyRent(manager, contract.id, cycle.months.map((m) => m.period)));
-    const months = cycle.months.filter((m) => !billed.has(m.period));
+    // Mỗi ngày ở chỉ tính tiền phòng một lần: chỉ bỏ tháng nếu hóa đơn tháng đã tính lấn sang ngày thuộc chu kỳ
+    const billed = await this.monthlyRentBilledDays(manager, contract.id, cycle.months.map((m) => m.period));
+    const months = cycle.months.filter((m) => !this.isMonthAlreadyBilled(m.period, cycle.from, billed));
     if (months.length === 0) return null;
 
     const rent = await selectOne<{ id: string; name: string; unit: string }>(
@@ -223,24 +223,60 @@ export class RentCycleService {
       const rent = segments.find((s) => s.from <= invoice.coverage_from && invoice.coverage_from <= s.to)?.rent;
       if (rent === undefined) continue;
       const months = monthsOf(start, invoice.coverage_to, rent);
-      const billed = new Set(await this.monthsWithMonthlyRent(manager, contractId, months.map((m) => m.period)));
-      amount += months.filter((m) => !billed.has(m.period)).reduce((sum, m) => sum + m.amount, 0);
+      const billed = await this.monthlyRentBilledDays(manager, contractId, months.map((m) => m.period));
+      amount += months
+        .filter((m) => !this.isMonthAlreadyBilled(m.period, invoice.coverage_from, billed))
+        .reduce((sum, m) => sum + m.amount, 0);
       from ??= start;
     }
     return { from: from ?? firstUnused, to: invoices[invoices.length - 1].coverage_to, amount };
   }
 
-  /** Các kỳ trong danh sách đã có tiền phòng trên hóa đơn tháng của hợp đồng. */
-  private async monthsWithMonthlyRent(manager: EntityManager, contractId: string, periods: string[]) {
-    const rows = await selectRows<{ period: string }>(
+  /** Số ngày tiền phòng đã tính trên hóa đơn tháng của hợp đồng theo từng kỳ. */
+  private async monthlyRentBilledDays(manager: EntityManager, contractId: string, periods: string[]) {
+    const rows = await selectRows<{ period: string; days_charged: number | null; start_date: string }>(
       manager,
-      `select distinct bp.period from public.invoices i
+      `select bp.period,
+              case when bool_or(l.days_charged is null) then null else sum(l.days_charged)::int end as days_charged,
+              min(c.start_date)::text as start_date
+         from public.invoices i
+         join public.contracts c on c.id = i.contract_id
          join public.billing_periods bp on bp.id = i.period_id
          join public.invoice_lines l on l.invoice_id = i.id and l.calculation_method = 'CONTRACT_RENT'
-        where i.contract_id = $1 and i.invoice_type = 'MONTHLY' and bp.period = any($2::text[])`,
+        where i.contract_id = $1 and i.invoice_type = 'MONTHLY' and bp.period = any($2::text[])
+        group by bp.period`,
       [contractId, periods],
     );
-    return rows.map((r) => r.period);
+    return new Map(
+      rows.map((r) => [
+        r.period,
+        {
+          daysCharged: r.days_charged === null ? daysInPeriod(r.period) : Number(r.days_charged),
+          startDate: r.start_date,
+        },
+      ]),
+    );
+  }
+
+  /**
+   * Chỉ bỏ tháng khỏi hóa đơn chu kỳ khi hóa đơn tháng đã tính lấn vào phần ngày của chu kỳ
+   * (ví dụ gia hạn được ghi sau khi hóa đơn tháng đã phát hành trọn tháng).
+   * Nếu hóa đơn tháng chỉ tính các ngày trước ngày bắt đầu chu kỳ (gia hạn giữa tháng từ chu kỳ 1 lên N),
+   * hai khoảng ngày rời nhau nên vẫn phải tính phần ngày thuộc chu kỳ.
+   */
+  private isMonthAlreadyBilled(
+    period: string,
+    cycleCoverageFrom: string,
+    billed: Map<string, { daysCharged: number; startDate: string }>,
+  ): boolean {
+    const entry = billed.get(period);
+    if (!entry) return false;
+    const firstDay = firstDayOf(period);
+    const monthStart = entry.startDate > firstDay ? entry.startDate : firstDay;
+    const cycleMonthStart = cycleCoverageFrom > firstDay ? cycleCoverageFrom : firstDay;
+    const availableBeforeCycle =
+      cycleMonthStart > monthStart ? daysBetween(monthStart, addDays(cycleMonthStart, -1)) : 0;
+    return entry.daysCharged > availableBeforeCycle;
   }
 
   /** TP-YYYYMMDD-<mã phòng>; trùng mã (hợp đồng khác của phòng cùng ngày bắt đầu chu kỳ) thì thêm hậu tố. */
